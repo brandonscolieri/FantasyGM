@@ -126,7 +126,7 @@ def _fetch_players_cache(access_token: str, league_key: str, max_total: int = 10
         if results:
             break
 
-    cache = {"pages": len(results), "payload": results}
+    cache = {"league_key": league_key, "pages": len(results), "payload": results}
     save_json(cache, DATA_DIR / "free_agents_ALL.json")
     return cache
 
@@ -282,6 +282,7 @@ if __name__ == "__main__":
     parser.add_argument("--live-teams", action="store_true", help="Fetch latest teams")
     parser.add_argument("--live-draftresults", action="store_true", help="Fetch latest draftresults (recommended during draft)")
     parser.add_argument("--include-free-agents", action="store_true", help="Include any previously saved free_agents_*.json references")
+    parser.add_argument("--league-key", type=str, default="", help="Override league key (e.g., 461.l.386172). If not provided, falls back to resolve_league_key_from_standings().")
 
     # Next-pick & recommendations
     parser.add_argument("--update-for-pick", action="store_true", help="Also write ready_for_pick.json (remaining players + roster needs)")
@@ -304,32 +305,34 @@ if __name__ == "__main__":
     # Optionally refresh changing endpoints first
     tokens = None
     access = None
-    league_key = None
+    league_key = args.league_key.strip() if getattr(args, "league_key", "") else None
 
     def ensure_auth():
         global tokens, access, league_key
         if access is None:
             tokens = load_tokens()
             access = tokens["access_token"]
-            league_key = resolve_league_key_from_standings()
+            # Only resolve if no CLI override was provided
+            if not league_key:
+                league_key = resolve_league_key_from_standings()
 
     if args.live_standings or args.update_for_pick or args.recommend:
         ensure_auth()
         data = get_json(f"{API_BASE}/league/{league_key}/standings?format=json", access)
         save_json(data, DATA_DIR / "standings.json")
-        print("Refreshed data/standings.json")
+        print(f"Refreshed data/standings.json (league_key={league_key})")
 
     if args.live_teams or args.update_for_pick or args.recommend:
         ensure_auth()
         data = get_json(f"{API_BASE}/league/{league_key}/teams?format=json", access)
         save_json(data, DATA_DIR / "teams.json")
-        print("Refreshed data/teams.json")
+        print(f"Refreshed data/teams.json (league_key={league_key})")
 
     if args.live_draftresults or args.update_for_pick or args.recommend:
         ensure_auth()
         data = get_json(f"{API_BASE}/league/{league_key}/draftresults?format=json", access)
         save_json(data, DATA_DIR / "draftresults.json")
-        print("Refreshed data/draftresults.json")
+        print(f"Refreshed data/draftresults.json (league_key={league_key})")
 
     # Load (possibly refreshed) files
     standings = _read(DATA_DIR / "standings.json")
@@ -410,12 +413,19 @@ if __name__ == "__main__":
     # ----------------- next-pick & recommendations -----------------
     if args.update_for_pick or args.recommend or args.emit_prompts:
         fa_all_path = DATA_DIR / "free_agents_ALL.json"
-        if args.refresh_players or (not fa_all_path.exists()):
-            print("Refreshing players cache (ALL)... this may take a minute")
+        players_cache = _read(fa_all_path) if fa_all_path.exists() else None
+        needs_players_refresh = (
+            args.refresh_players
+            or (players_cache is None)
+            or (players_cache.get("league_key") != league_key)
+        )
+        if needs_players_refresh:
+            if players_cache and players_cache.get("league_key") and players_cache.get("league_key") != league_key:
+                print(f"Detected players cache for different league ({players_cache.get('league_key')}), refreshing for {league_key}...")
+            else:
+                print("Refreshing players cache (ALL)... this may take a minute")
             ensure_auth()
             players_cache = _fetch_players_cache(access, league_key)
-        else:
-            players_cache = _read(fa_all_path)
 
         ordered_players, players_index = _flatten_player_cache(players_cache)
         # If we're going to emit prompts, we may need recommendations even if --recommend wasn't set
@@ -549,15 +559,14 @@ if __name__ == "__main__":
 
             # Full prompt text
             full_text = (
-                "You are my fantasy football draft assistant. I’m on the clock in a snake draft. My team is Pain In The Ash."
-                "Recommend my next pick using the JSON context below.\n\n"
+                "You are my fantasy football draft assistant. I’m on the clock in a draft. My team is 'Undercats & dogs'. Recommend my next pick using the JSON context below and pull the settings saved in the settings.json file if you need to know which type of draft we are using and the settings for the league..\n\n"
                 "Constraints & rules:\n"
                 "- Only recommend players that appear in the ‘top_remaining_overall’ or ‘top_remaining_by_position’ lists.\n"
                 "- Optimize for: (1) BPA by Yahoo O-Rank, (2) filling remaining STARTING slots (QB/RB/WR/TE first), "
                 "(3) positional scarcity among remaining players.\n"
                 "- De-emphasize K/DEF unless my needs are filled and the K/DEF candidate is a clear outlier.\n"
                 "- Be concise and decisive.\n\n"
-                "- Pull in player information and stats from the internet as well to guide your decision on optimal draft picks. For example, factor in injuries, current events like marital scandals, etc.\n\n"
+                "- Pull in player information and stats from the internet as well to guide your decision on optimal draft picks. For example, factor in injuries and consider the type of injury and if it is serious enough to impact their playing for the season, current events like marital scandals or legal troubles, etc.\n\n"
                 "Primary context (ready_for_pick):\n" + summary_json + "\n\n"
                 "Optional additional context:\n"
                 "- Roster positions (from settings):\n" + roster_snippet + "\n\n"
